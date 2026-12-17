@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase } from '../lib/supabase.js';
 import { useNavigate } from 'react-router-dom';
 import { Map } from '../components/Map.jsx';
-import { getInsights } from '../lib/api.js';
+import { getInsights, getCachedInsights } from '../lib/api.js';
 import { useAuth } from '../lib/AuthContext.jsx';
 import {
   AlertCircle, BrainCircuit, CheckCircle, Clock,
@@ -146,21 +146,30 @@ export default function Dashboard() {
   useEffect(() => {
     const lat = mapCenter.lat;
     const lng = mapCenter.lng;
-    if (!lat || !lng || (lat === 0 && lng === 0) || !user) return;
+    if (!lat || !lng || (lat === 0 && lng === 0)) return;
 
     let isMounted = true;
     debounceRef.current = setTimeout(async () => {
       if (!isMounted) return;
-      setInsightLoading(true);
-      try {
-        const { data: { session } } = await supabase.auth.getSession();
-        const token = session?.access_token;
-        const result = await getInsights(lat, lng, 5, token);
-        if (isMounted) setInsight(result);
-      } catch (err) {
-        console.error('Insights fetch failed:', err);
-      } finally {
-        if (isMounted) setInsightLoading(false);
+      if (user) {
+        setInsightLoading(true);
+        try {
+          const { data: { session } } = await supabase.auth.getSession();
+          const token = session?.access_token;
+          const result = await getInsights(lat, lng, 5, token);
+          if (isMounted) setInsight(result);
+        } catch (err) {
+          console.error('Insights fetch failed:', err);
+        } finally {
+          if (isMounted) setInsightLoading(false);
+        }
+      } else {
+        try {
+          const result = await getCachedInsights(lat, lng);
+          if (isMounted) setInsight(result?.insight ? result : null);
+        } catch (err) {
+          console.error('Cached insights fetch failed:', err);
+        }
       }
     }, 1000);
 

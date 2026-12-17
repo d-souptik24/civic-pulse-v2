@@ -2,6 +2,7 @@ import express from "express";
 import { callGemini, extractJSON, toInlineImage } from "../lib/gemini.js";
 import { signVerdict } from "../lib/token.js";
 import { isValidStorageUrl } from "../lib/validation.js";
+import { supabase } from "../lib/supabase.js";
 import auth from "../middleware/auth.js";
 
 const router = express.Router();
@@ -21,41 +22,59 @@ const FALLBACK_DEFAULTS = {
   reasoning: null,
 };
 
-// ── Per-user abuse counter ───────────────────────────────────────────────────
-// Tracks consecutive rejected (inauthentic) uploads per user.
-// 3 consecutive rejections within the TTL window → HTTP 429 cooldown.
-const abuseMap = new Map(); // uid → { count, firstRejectedAt }
+// ── Per-user abuse counter (persisted in Supabase profiles) ──────────────────
+// 3 consecutive rejections → HTTP 429 cooldown for 30 minutes.
 const ABUSE_MAX_REJECTIONS = 3;
-const ABUSE_WINDOW_MS = 30 * 60 * 1000; // 30 minutes
+const ABUSE_COOLDOWN_MINUTES = 30;
+const ABUSE_WINDOW_MS = ABUSE_COOLDOWN_MINUTES * 60 * 1000;
 
-function checkAbuse(uid) {
-  const entry = abuseMap.get(uid);
-  if (!entry) return { blocked: false };
+async function checkAbuse(uid) {
+  const { data: profile, error } = await supabase
+    .from("profiles")
+    .select("rejection_count, banned_until")
+    .eq("id", uid)
+    .maybeSingle();
 
-  // Window expired — reset
-  if (Date.now() - entry.firstRejectedAt > ABUSE_WINDOW_MS) {
-    abuseMap.delete(uid);
-    return { blocked: false };
+  if (error || !profile) {
+    if (error) console.error("Abuse check failed:", error.message);
+    return { blocked: false, rejectionCount: 0 };
   }
 
-  if (entry.count >= ABUSE_MAX_REJECTIONS) {
-    return { blocked: true, cooldownMinutes: 30 };
+  if (profile.banned_until) {
+    const remainingMs = new Date(profile.banned_until).getTime() - Date.now();
+    if (remainingMs > 0) {
+      return { blocked: true, cooldownMinutes: Math.ceil(remainingMs / 60000) };
+    }
+    await supabase
+      .from("profiles")
+      .update({ rejection_count: 0, banned_until: null })
+      .eq("id", uid);
+    return { blocked: false, rejectionCount: 0 };
   }
 
-  return { blocked: false };
+  return { blocked: false, rejectionCount: profile.rejection_count || 0 };
 }
 
-function recordRejection(uid) {
-  const entry = abuseMap.get(uid);
-  if (!entry || Date.now() - entry.firstRejectedAt > ABUSE_WINDOW_MS) {
-    abuseMap.set(uid, { count: 1, firstRejectedAt: Date.now() });
-  } else {
-    entry.count += 1;
-  }
+async function recordRejection(uid, currentCount = 0) {
+  const nextCount = currentCount + 1;
+  const updates =
+    nextCount >= ABUSE_MAX_REJECTIONS
+      ? {
+          rejection_count: nextCount,
+          banned_until: new Date(Date.now() + ABUSE_WINDOW_MS).toISOString(),
+        }
+      : { rejection_count: nextCount };
+
+  const { error } = await supabase.from("profiles").update(updates).eq("id", uid);
+  if (error) console.error("Failed to record rejection:", error.message);
 }
 
-function resetAbuse(uid) {
-  abuseMap.delete(uid);
+async function resetAbuse(uid) {
+  const { error } = await supabase
+    .from("profiles")
+    .update({ rejection_count: 0, banned_until: null })
+    .eq("id", uid);
+  if (error) console.error("Failed to reset abuse counter:", error.message);
 }
 
 router.post("/", auth, async (req, res) => {
@@ -63,7 +82,7 @@ router.post("/", auth, async (req, res) => {
   const uid = req.user.uid;
 
   // Check abuse cooldown before burning a Gemini API call
-  const abuse = checkAbuse(uid);
+  const abuse = await checkAbuse(uid);
   if (abuse.blocked) {
     return res.status(429).json({
       error: `Too many rejected uploads. Please wait ${abuse.cooldownMinutes} minutes before trying again.`,
@@ -133,9 +152,9 @@ Do NOT wrap the output in markdown code blocks. Output ONLY raw valid JSON.`;
 
     // 6. Track abuse if inauthentic, reset on authentic
     if (!result.isAuthentic) {
-      recordRejection(uid);
-    } else {
-      resetAbuse(uid);
+      await recordRejection(uid, abuse.rejectionCount);
+    } else if (abuse.rejectionCount > 0) {
+      await resetAbuse(uid);
     }
 
     // 7. Sign the verdict — client must send this back at POST /api/issues

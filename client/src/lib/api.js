@@ -65,6 +65,10 @@ export async function updateIssueStatus(issueId, status, token) {
 }
 
 // ── Pipeline 3: Hotspot insights ──────────────────────────────────────────────
+export async function getCachedInsights(lat, lng) {
+  return request(`/insights?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`);
+}
+
 export async function getInsights(lat, lng, radiusKm = 5, token) {
   return request('/insights', {
     method: 'POST',

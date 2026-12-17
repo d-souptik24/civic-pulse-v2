@@ -8,6 +8,47 @@ const router = express.Router();
 
 
 
+const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+
+async function getFreshCachedInsight(lat, lng) {
+  const cacheKey = `${Math.round(Number(lat) * 100) / 100}_${Math.round(Number(lng) * 100) / 100}`;
+  const { data: cached } = await supabase
+    .from('insights')
+    .select('insight, issue_count, last_updated')
+    .eq('geohash', cacheKey)
+    .maybeSingle();
+
+  if (cached && Date.now() - new Date(cached.last_updated).getTime() < CACHE_TTL_MS) {
+    return {
+      cacheKey,
+      hit: {
+        geohash: cacheKey,
+        insight: cached.insight,
+        issueCount: cached.issue_count,
+        cached: true,
+      },
+    };
+  }
+  return { cacheKey, hit: null };
+}
+
+// Pipeline 3 (Public Read): Return cached hotspot insight without invoking Gemini
+// GET /api/insights?lat=...&lng=...
+router.get('/', async (req, res) => {
+  try {
+    const { lat, lng } = req.query;
+    if (!isValidCoordinate(lat, lng)) {
+      return res.status(400).json({ error: 'Missing or invalid coordinates' });
+    }
+
+    const { cacheKey, hit } = await getFreshCachedInsight(lat, lng);
+    return res.json(hit || { geohash: cacheKey, insight: null, issueCount: 0, cached: false });
+  } catch (error) {
+    console.error('Cached insights lookup failed:', error);
+    res.status(500).json({ error: 'Failed to fetch cached insights' });
+  }
+});
+
 // Pipeline 3: Predictive Hotspot Mapper
 // POST /api/insights
 router.post('/', auth, async (req, res) => {
@@ -18,26 +59,10 @@ router.post('/', auth, async (req, res) => {
       return res.status(400).json({ error: 'Missing or invalid coordinates' });
     }
 
-    const cacheKey = `${Math.round(lat * 100) / 100}_${Math.round(lng * 100) / 100}`;
-    const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-
     // 1. Check cache
-    const { data: cached } = await supabase
-      .from('insights')
-      .select('insight, issue_count, last_updated')
-      .eq('geohash', cacheKey)
-      .single();
-
-    if (cached) {
-      const ageMs = Date.now() - new Date(cached.last_updated).getTime();
-      if (ageMs < CACHE_TTL_MS) {
-        return res.json({
-          geohash: cacheKey,
-          insight: cached.insight,
-          issueCount: cached.issue_count,
-          cached: true,
-        });
-      }
+    const { cacheKey, hit } = await getFreshCachedInsight(lat, lng);
+    if (hit) {
+      return res.json(hit);
     }
 
     // 2. Cache miss — query issues within ~5km using PostGIS
